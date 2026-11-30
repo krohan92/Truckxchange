@@ -15,9 +15,6 @@
         "NSPhotoLibraryUsageDescription": "Upload rig photos and documents",
         "NSMicrophoneUsageDescription": "Record inspection walkaround videos",
         "NSLocationAlwaysAndWhenInUseUsageDescription": "RigRent uses your location in the background to detect when you've arrived at pickup or return, so it can prompt you to start or finish a trip.",
-        "UIBackgroundModes": [
-          "location"
-        ],
         "ITSAppUsesNonExemptEncryption": false
       }
     },
@@ -59,7 +56,7 @@
           "locationWhenInUsePermission": "RigRent uses your location to show nearby trucks and trailers, and to tag your listing's pickup location.",
           "locationAlwaysAndWhenInUsePermission": "RigRent uses your location in the background to detect when you've arrived at pickup or return, so it can prompt you to start or finish a trip.",
           "isAndroidBackgroundLocationEnabled": true,
-          "isIosBackgroundLocationEnabled": true
+          "isIosBackgroundLocationEnabled": false
         }
       ],
       [
