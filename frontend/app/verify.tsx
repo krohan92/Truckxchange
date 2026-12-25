@@ -1,5 +1,6 @@
-import React, { useCallback, useState } from "react";
-import { View, StyleSheet, Pressable, ScrollView, Linking } from "react-native";
+import React, { useCallback, useRef, useState } from "react";
+import { View, StyleSheet, Pressable, ScrollView, Linking, Modal, Platform } from "react-native";
+import { CameraView, useCameraPermissions } from "expo-camera";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
 import * as Haptics from "expo-haptics";
@@ -23,6 +24,9 @@ export default function Verify() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState<any>(null);
+  const [scanning, setScanning] = useState(false);
+  const scanned = useRef(false);
+  const [camPerm, requestCamPerm] = useCameraPermissions();
 
   useFocusEffect(useCallback(() => {
     apiFetch<any>("/verify/status").then(setStatus).catch(() => {});
@@ -70,6 +74,41 @@ export default function Verify() {
     } catch (e: any) {
       setError(e.message || "Verification failed");
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openBarcodeScanner = async () => {
+    setError("");
+    if (!camPerm?.granted) {
+      const res = await requestCamPerm();
+      if (!res.granted) {
+        setError("Camera access is blocked. Open Settings to enable it.");
+        return;
+      }
+    }
+    scanned.current = false;
+    setScanning(true);
+  };
+
+  const onBarcode = async (code: string) => {
+    if (scanned.current) return;
+    scanned.current = true;
+    setScanning(false);
+    setPreview((p) => ({ ...p, license: null }));
+    setBusy(true);
+    setError("");
+    setResult((r) => ({ ...r, license: null }));
+    try {
+      const res = await apiFetch<any>("/verify/license-barcode", { method: "POST", body: { barcode: code } });
+      setResult((r) => ({ ...r, license: res }));
+      await refresh();
+      Haptics.notificationAsync(
+        res.passed ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Error
+      ).catch(() => {});
+    } catch (e: any) {
+      setError(e.message || "Verification failed");
     } finally {
       setBusy(false);
     }
@@ -131,6 +170,7 @@ export default function Verify() {
               <Display size={type.lg}>{r.passed ? "VERIFIED" : "NOT ACCEPTED"}</Display>
               {r.expired === true ? <Badge label="Expired" tone="error" /> : null}
             </View>
+            {!r.passed && r.note ? <Txt color={colors.error} style={{ lineHeight: 22 }}>{r.note}</Txt> : null}
             {Object.entries(r.extracted || {})
               .filter(([k]) => !["is_readable", "notes"].includes(k))
               .map(([k, v]) => (
@@ -151,6 +191,10 @@ export default function Verify() {
           </View>
         ) : null}
 
+        {tab === "license" && Platform.OS !== "web" ? (
+          <Btn title="Scan barcode on back of license" icon="barcode-scan" onPress={openBarcodeScanner} loading={busy} testID="barcode-btn" />
+        ) : null}
+
         <View style={{ flexDirection: "row", gap: spacing.md }}>
           <Btn title="Take Photo" icon="camera" onPress={() => pick(true)} style={{ flex: 1 }} loading={busy} testID="camera-btn" />
           <Btn title="Upload" icon="image" variant="secondary" onPress={() => pick(false)} style={{ flex: 1 }} loading={busy} testID="upload-btn" />
@@ -160,6 +204,23 @@ export default function Verify() {
           <Btn title="Done" icon="arrow-right" onPress={() => goBack(router)} testID="done-btn" />
         )}
       </ScrollView>
+
+      <Modal visible={scanning} animationType="slide" onRequestClose={() => setScanning(false)}>
+        <View style={{ flex: 1, backgroundColor: "#000" }}>
+          <CameraView
+            style={{ flex: 1 }}
+            facing="back"
+            barcodeScannerSettings={{ barcodeTypes: ["pdf417"] }}
+            onBarcodeScanned={(e) => onBarcode(e.data)}
+          />
+          <View style={[styles.scanHint, { paddingBottom: insets.bottom + spacing.lg }]}>
+            <Txt weight="bold" color="#fff" style={{ textAlign: "center" }}>
+              Hold the back of your license so the long barcode fits in view
+            </Txt>
+            <Btn title="Cancel" variant="secondary" onPress={() => setScanning(false)} testID="barcode-cancel" />
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -193,6 +254,7 @@ function renderStatusBanner(tab: DocType, status: any) {
 }
 
 const styles = StyleSheet.create({
+  scanHint: { position: "absolute", left: 0, right: 0, bottom: 0, padding: spacing.lg, gap: spacing.md, backgroundColor: "rgba(0,0,0,0.6)" },
   container: { flex: 1, backgroundColor: colors.surface },
   header: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: spacing.lg, paddingBottom: spacing.md },
   iconBtn: { width: 40, height: 40, borderRadius: radius.pill, backgroundColor: colors.surfaceSecondary, alignItems: "center", justifyContent: "center" },

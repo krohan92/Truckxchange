@@ -37,6 +37,7 @@ JWT_ALGO = "HS256"
 TOKEN_DAYS = 30
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+MIN_RENTER_AGE = int(os.environ.get("MIN_RENTER_AGE", "21"))
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://truckxchange-frontend.vercel.app")
@@ -764,6 +765,126 @@ def compute_expired(expiry_date: Optional[str]) -> Optional[bool]:
         return None
 
 
+# ------------------------------------------------ license rules + barcode ----
+def _parse_any_date(text: Optional[str]):
+    """Return a date from many formats, or None."""
+    if not text or not str(text).strip():
+        return None
+    t = str(text).strip()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d", "%m-%d-%Y", "%m/%d/%y", "%Y%m%d", "%m%d%Y"):
+        try:
+            return datetime.strptime(t, fmt).date()
+        except ValueError:
+            continue
+    try:
+        return dateparser.parse(t, fuzzy=False).date()
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
+def _name_tokens(name: Optional[str]) -> List[str]:
+    cleaned = re.sub(r"[^a-z\s]", " ", (name or "").lower())
+    return [t for t in cleaned.split() if t not in {"jr", "sr", "ii", "iii", "iv"}]
+
+
+def names_match(license_name: Optional[str], account_name: Optional[str]) -> bool:
+    """Loose match: the license last name must appear in the account name, and the
+    first name (or its initial) must too. Handles 'LAST, FIRST' and 'FIRST MIDDLE LAST'."""
+    if not license_name or not account_name:
+        return False
+    raw = license_name.strip()
+    if "," in raw:
+        last_part, _, first_part = raw.partition(",")
+        last_tokens, first_tokens = _name_tokens(last_part), _name_tokens(first_part)
+    else:
+        toks = _name_tokens(raw)
+        if len(toks) < 2:
+            return False
+        first_tokens, last_tokens = toks[:1], toks[-1:]
+    acct = _name_tokens(account_name)
+    if not first_tokens or not last_tokens or not acct:
+        return False
+    last_ok = any(t in acct for t in last_tokens)
+    first_ok = any(t in acct or any(a.startswith(t[0]) and len(a) == 1 for a in acct) for t in first_tokens[:1])
+    return last_ok and first_ok
+
+
+def evaluate_license(info: dict, account_name: str) -> dict:
+    """Apply the license rules. info keys: readable, full_name, expiry_date, date_of_birth.
+    Returns {passed, status, expired, note}."""
+    today = datetime.now(timezone.utc).date()
+    if not info.get("readable"):
+        return {"passed": False, "status": "rejected", "expired": None,
+                "note": "We couldn't read this license. Retake a clear, well-lit photo, or scan the barcode on the back."}
+    exp = _parse_any_date(info.get("expiry_date"))
+    if exp is None:
+        return {"passed": False, "status": "pending_review", "expired": None,
+                "note": "We couldn't read the expiry date, so this license was sent for manual review."}
+    if exp < today:
+        return {"passed": False, "status": "expired", "expired": True,
+                "note": f"This license expired on {exp.isoformat()}. Please add a current, valid license."}
+    dob = _parse_any_date(info.get("date_of_birth"))
+    if dob is not None:
+        age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        if age < MIN_RENTER_AGE:
+            return {"passed": False, "status": "rejected", "expired": False,
+                    "note": f"You must be at least {MIN_RENTER_AGE} years old to rent."}
+    if not names_match(info.get("full_name"), account_name):
+        return {"passed": False, "status": "rejected", "expired": False,
+                "note": f"The name on the license ({info.get('full_name') or 'unreadable'}) doesn't match your account name ({account_name}). "
+                        "Update your name in Profile to match your license, then try again."}
+    return {"passed": True, "status": "verified", "expired": False, "note": None}
+
+
+_AAMVA_FIELDS = {"DAQ", "DCS", "DAC", "DAD", "DCT", "DAA", "DBA", "DBB", "DAJ", "DCA", "DCG"}
+
+
+def parse_aamva(raw: str) -> dict:
+    """Parse the PDF417 barcode on the back of a US/Canadian driver license (AAMVA)."""
+    fields: dict = {}
+    for token in re.split(r"[\r\n\x1e]+", raw or ""):
+        token = token.strip()
+        # the first data element shares a line with the header: '...0015DLDAQ12345'
+        if token[:3] not in _AAMVA_FIELDS:
+            m = re.search(r"(?:DL|ID)((?:" + "|".join(_AAMVA_FIELDS) + r").*)$", token)
+            if m:
+                token = m.group(1)
+        if len(token) > 3 and token[:3] in _AAMVA_FIELDS:
+            fields.setdefault(token[:3], token[3:].strip())
+
+    def to_date(v: Optional[str]) -> Optional[str]:
+        if not v or not v.isdigit() or len(v) != 8:
+            return None
+        canada = fields.get("DCG", "").upper() == "CAN"
+        fmts = ("%Y%m%d", "%m%d%Y") if (canada or int(v[:4]) > 1900) else ("%m%d%Y", "%Y%m%d")
+        for fmt in fmts:
+            try:
+                return datetime.strptime(v, fmt).date().isoformat()
+            except ValueError:
+                continue
+        return None
+
+    first, last = fields.get("DAC"), fields.get("DCS")
+    if not (first and last) and fields.get("DAA"):
+        parts = [p.strip() for p in fields["DAA"].split(",")]
+        last, first = parts[0], (parts[1] if len(parts) > 1 else "")
+    if not first and fields.get("DCT"):
+        first = fields["DCT"].split(",")[0].strip()
+    full_name = f"{(first or '').title()} {(last or '').title()}".strip() or None
+    number = fields.get("DAQ")
+    return {
+        "full_name": full_name,
+        "license_number": number,
+        "date_of_birth": to_date(fields.get("DBB")),
+        "expiry_date": to_date(fields.get("DBA")),
+        "license_class": fields.get("DCA"),
+        "state": fields.get("DAJ"),
+        "is_readable": bool(full_name and number and to_date(fields.get("DBA"))),
+        "notes": "Read from the barcode on the license.",
+    }
+
+
+
 # =============================================================== AUTH =========
 @api.get("/")
 async def root():
@@ -837,22 +958,33 @@ async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)
     expiry = extracted.get("expiry_date")
     expired = compute_expired(expiry)
 
-    passed = readable and expired is False
-    if passed:
-        status = "verified"
-    elif expired:
-        status = "expired"
-    elif readable and expired is None:
-        # Looks like a real document but the expiry date couldn't be read:
-        # send to an admin instead of rejecting a possibly valid document.
-        status = "pending_review"
+    if data.doc_type == "license":
+        verdict = evaluate_license(
+            {"readable": readable, "full_name": extracted.get("full_name"), "expiry_date": expiry,
+             "date_of_birth": extracted.get("date_of_birth")},
+            user["name"],
+        )
+        passed, status, expired, note = verdict["passed"], verdict["status"], verdict["expired"], verdict["note"]
     else:
-        status = "rejected"
+        passed = readable and expired is False
+        if passed:
+            status, note = "verified", None
+        elif expired:
+            status, note = "expired", "This insurance document appears to be expired. Please add a current policy."
+        elif readable and expired is None:
+            status, note = "pending_review", "We couldn't read the expiry date, so this document was sent for manual review."
+        else:
+            status, note = "rejected", "We couldn't clearly read this document — please retake a clear, well-lit photo."
 
+    return await _record_verification(user, data.doc_type, extracted, passed, status, expired, note, path)
+
+
+async def _record_verification(user: dict, doc_type: str, extracted: dict, passed: bool, status: str,
+                               expired: Optional[bool], note: Optional[str], path: Optional[str]) -> dict:
     record = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
-        "doc_type": data.doc_type,
+        "doc_type": doc_type,
         "storage_path": path,
         "extracted": extracted,
         "expired": expired,
@@ -863,32 +995,37 @@ async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)
     }
     await db.verifications.insert_one(dict(record))
 
-    info = {**extracted, "expired": expired, "status": status}
-    if passed:
-        note = None
-    elif expired:
-        note = "This document appears to be expired."
-    elif status == "pending_review":
-        note = "We couldn't read the expiry date, so this document was sent for manual review."
-    else:
-        note = "We couldn't clearly read this document — please retake a clear, well-lit photo."
-    if data.doc_type == "license":
+    prefix = "license" if doc_type == "license" else "insurance"
+    # A failed re-upload must not wipe a document that is already verified and still valid.
+    already_ok = bool(user.get(f"{prefix}_verified"))
+    if passed or not already_ok:
+        info = {**extracted, "expired": expired, "status": status}
         await db.users.update_one(
             {"id": user["id"]},
-            {"$set": {"license_verified": passed, "license_info": info, "license_status": status, "license_note": note}},
+            {"$set": {f"{prefix}_verified": passed, f"{prefix}_info": info,
+                      f"{prefix}_status": status, f"{prefix}_note": note}},
         )
-    else:
-        await db.users.update_one(
-            {"id": user["id"]},
-            {"$set": {"insurance_verified": passed, "insurance_info": info, "insurance_status": status, "insurance_note": note}},
-        )
+    return {"passed": passed, "status": status, "expired": expired, "extracted": extracted, "note": note}
 
-    return {
-        "passed": passed,
-        "status": status,
-        "expired": expired,
-        "extracted": extracted,
-    }
+
+class BarcodeIn(BaseModel):
+    barcode: str = Field(min_length=20, max_length=5000)
+
+
+@api.post("/verify/license-barcode")
+async def verify_license_barcode(data: BarcodeIn, user: dict = Depends(get_current_user)):
+    """Verify a license from the PDF417 barcode on its back (no AI, no photo)."""
+    extracted = parse_aamva(data.barcode)
+    verdict = evaluate_license(
+        {"readable": extracted["is_readable"], "full_name": extracted["full_name"],
+         "expiry_date": extracted["expiry_date"], "date_of_birth": extracted["date_of_birth"]},
+        user["name"],
+    )
+    if not extracted["is_readable"]:
+        verdict["note"] = "That barcode isn't a driver license. Scan the barcode on the back of your license."
+    return await _record_verification(
+        user, "license", extracted, verdict["passed"], verdict["status"], verdict["expired"], verdict["note"], None
+    )
 
 
 @api.get("/verify/status")
