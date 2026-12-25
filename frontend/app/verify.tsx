@@ -169,6 +169,7 @@ const STATUS_META: Record<string, { label: string; tone: "success" | "error" | "
   verified: { label: "Verified", tone: "success", icon: "check-decagram" },
   rejected: { label: "Rejected", tone: "error", icon: "close-circle" },
   expired: { label: "Expired", tone: "error", icon: "calendar-remove" },
+  pending_review: { label: "Pending review", tone: "warning", icon: "clock-outline" },
   resubmission_requested: { label: "Resubmission requested", tone: "warning", icon: "reload-alert" },
 };
 

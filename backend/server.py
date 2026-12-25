@@ -36,6 +36,7 @@ if JWT_SECRET == "rigrent-dev-secret-change-me":
 JWT_ALGO = "HS256"
 TOKEN_DAYS = 30
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://truckxchange-frontend.vercel.app")
@@ -663,7 +664,20 @@ async def notify(user_id: str, title: str, body: str, ntype: str, data: Optional
 
 
 # --------------------------------------------------------- AI verification ---
-def _call_claude_vision(system_message: str, instruction: str, image_base64: str) -> str:
+def _detect_image_type(raw: bytes) -> str:
+    """Sniff the real image format; the API rejects a media_type that doesn't match the bytes."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def _call_claude_vision(system_message: str, instruction: str, image_base64: str, media_type: str = "image/jpeg") -> str:
     """Blocking call to Claude's vision API. Run this inside a threadpool."""
     if not ANTHROPIC_API_KEY:
         raise RuntimeError("ANTHROPIC_API_KEY is not set")
@@ -675,7 +689,7 @@ def _call_claude_vision(system_message: str, instruction: str, image_base64: str
             "content-type": "application/json",
         },
         json={
-            "model": "claude-sonnet-5",
+            "model": ANTHROPIC_MODEL,
             "max_tokens": 1024,
             "system": system_message,
             "messages": [
@@ -684,7 +698,7 @@ def _call_claude_vision(system_message: str, instruction: str, image_base64: str
                     "content": [
                         {
                             "type": "image",
-                            "source": {"type": "base64", "media_type": "image/jpeg", "data": image_base64},
+                            "source": {"type": "base64", "media_type": media_type, "data": image_base64},
                         },
                         {"type": "text", "text": instruction},
                     ],
@@ -693,12 +707,14 @@ def _call_claude_vision(system_message: str, instruction: str, image_base64: str
         },
         timeout=60,
     )
+    if not resp.ok:
+        logger.error(f"Anthropic vision API {resp.status_code}: {resp.text[:500]}")
     resp.raise_for_status()
     data = resp.json()
     return "".join(block.get("text", "") for block in data.get("content", []) if block.get("type") == "text")
 
 
-async def ai_extract(doc_type: str, image_base64: str) -> dict:
+async def ai_extract(doc_type: str, image_base64: str, media_type: str = "image/jpeg") -> dict:
     """Use Claude vision to read a license or insurance document."""
     system_message = "You extract structured data from identity and insurance documents and return strict JSON only."
 
@@ -721,7 +737,7 @@ async def ai_extract(doc_type: str, image_base64: str) -> dict:
             "If the image is not an insurance document or unreadable, set is_readable=false."
         )
 
-    raw = await run_in_threadpool(_call_claude_vision, system_message, instruction, image_base64)
+    raw = await run_in_threadpool(_call_claude_vision, system_message, instruction, image_base64, media_type)
 
     text = raw.strip()
     match = re.search(r"\{.*\}", text, re.DOTALL)
@@ -732,15 +748,20 @@ async def ai_extract(doc_type: str, image_base64: str) -> dict:
 
 
 def compute_expired(expiry_date: Optional[str]) -> Optional[bool]:
-    if not expiry_date:
+    """True/False if the date can be read, None if it can't."""
+    if not expiry_date or not str(expiry_date).strip():
         return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d"):
+    text = str(expiry_date).strip()
+    today = datetime.now(timezone.utc).date()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d", "%m-%d-%Y", "%m/%d/%y"):
         try:
-            dt = datetime.strptime(expiry_date, fmt)
-            return dt.date() < datetime.now(timezone.utc).date()
+            return datetime.strptime(text, fmt).date() < today
         except ValueError:
             continue
-    return None
+    try:  # e.g. "Mar 5, 2028", "05 MAR 2028"
+        return dateparser.parse(text, fuzzy=False).date() < today
+    except (ValueError, OverflowError, TypeError):
+        return None
 
 
 # =============================================================== AUTH =========
@@ -796,8 +817,10 @@ async def me(user: dict = Depends(get_current_user)):
 # =========================================================== VERIFICATION =====
 @api.post("/verify/document")
 async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)):
+    media_type = "image/jpeg"
     try:
         raw = base64.b64decode(data.image_base64)
+        media_type = _detect_image_type(raw)
         path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.jpg"
         await put_object(path, raw, "image/jpeg")
     except Exception as e:
@@ -805,7 +828,7 @@ async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)
         path = None
 
     try:
-        extracted = await ai_extract(data.doc_type, data.image_base64)
+        extracted = await ai_extract(data.doc_type, data.image_base64, media_type)
     except Exception as e:
         logger.error(f"AI extract failed: {e}")
         raise HTTPException(status_code=502, detail="Could not read the document. Please retake a clear photo.")
@@ -814,12 +837,17 @@ async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)
     expiry = extracted.get("expiry_date")
     expired = compute_expired(expiry)
 
-    if data.doc_type == "license":
-        passed = readable and expired is False
-        status = "verified" if passed else ("expired" if expired else "rejected")
+    passed = readable and expired is False
+    if passed:
+        status = "verified"
+    elif expired:
+        status = "expired"
+    elif readable and expired is None:
+        # Looks like a real document but the expiry date couldn't be read:
+        # send to an admin instead of rejecting a possibly valid document.
+        status = "pending_review"
     else:
-        passed = readable and expired is False
-        status = "verified" if passed else ("expired" if expired else "rejected")
+        status = "rejected"
 
     record = {
         "id": str(uuid.uuid4()),
@@ -836,10 +864,14 @@ async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)
     await db.verifications.insert_one(dict(record))
 
     info = {**extracted, "expired": expired, "status": status}
-    note = None if passed else (
-        "This document appears to be expired." if expired else
-        "We couldn't clearly read this document — please retake a clear, well-lit photo."
-    )
+    if passed:
+        note = None
+    elif expired:
+        note = "This document appears to be expired."
+    elif status == "pending_review":
+        note = "We couldn't read the expiry date, so this document was sent for manual review."
+    else:
+        note = "We couldn't clearly read this document — please retake a clear, well-lit photo."
     if data.doc_type == "license":
         await db.users.update_one(
             {"id": user["id"]},
