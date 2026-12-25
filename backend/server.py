@@ -4,6 +4,9 @@ import json
 import uuid
 import base64
 import logging
+import secrets
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Literal
@@ -30,9 +33,14 @@ mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "rigrent-dev-secret-change-me")
-if JWT_SECRET == "rigrent-dev-secret-change-me":
-    logging.getLogger("rigrent").error("JWT_SECRET is not set - using an insecure default. Set it in the environment!")
+JWT_SECRET = os.environ.get("JWT_SECRET", "")
+if len(JWT_SECRET) < 32:
+    # Never fall back to a publicly known secret (anyone could forge admin tokens).
+    # A random per-process secret is safe but logs everyone out on each restart.
+    logging.getLogger("rigrent").error(
+        "JWT_SECRET is missing or shorter than 32 characters - using a random temporary secret. "
+        "Set a long JWT_SECRET in the environment so logins survive restarts!")
+    JWT_SECRET = secrets.token_urlsafe(48)
 JWT_ALGO = "HS256"
 TOKEN_DAYS = 30
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -84,7 +92,7 @@ Role = Literal["renter", "owner", "vendor", "admin"]
 class RegisterIn(BaseModel):
     name: str
     email: EmailStr
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
     role: Role = "renter"
 
 
@@ -95,7 +103,7 @@ class LoginIn(BaseModel):
 
 class VerifyIn(BaseModel):
     doc_type: Literal["license", "insurance"]
-    image_base64: str
+    image_base64: str = Field(max_length=12_000_000)  # ~9 MB image
 
 
 class ListingIn(BaseModel):
@@ -427,6 +435,40 @@ def require(*roles: str):
             raise HTTPException(status_code=403, detail="Insufficient permissions")
         return user
     return dep
+
+
+# ------------------------------------------------------------ rate limiting ---
+_RATE: dict = defaultdict(deque)
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_rate(key: str, limit: int, window_s: int) -> None:
+    """Sliding-window limiter (in-memory; fine for one Railway instance)."""
+    now = time.monotonic()
+    q = _RATE[key]
+    while q and now - q[0] > window_s:
+        q.popleft()
+    if len(q) >= limit:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a few minutes and try again.")
+    q.append(now)
+    if len(_RATE) > 20000:  # keep memory bounded
+        for k in [k for k, v in _RATE.items() if not v or now - v[-1] > 3600]:
+            _RATE.pop(k, None)
+
+
+def user_from_token(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    try:
+        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])["sub"]
+    except Exception:
+        return None
 
 
 # Owner subscriptions are now RigRent's only revenue source from the rental
@@ -892,7 +934,8 @@ async def root():
 
 
 @api.post("/auth/register")
-async def register(data: RegisterIn):
+async def register(data: RegisterIn, request: Request):
+    check_rate(f"register:{client_ip(request)}", 10, 3600)
     email = data.email.lower().strip()
     exists = await db.users.find_one({"email": email})
     if exists:
@@ -920,8 +963,10 @@ async def register(data: RegisterIn):
 
 
 @api.post("/auth/login")
-async def login(data: LoginIn):
+async def login(data: LoginIn, request: Request):
     email = data.email.lower().strip()
+    check_rate(f"login:ip:{client_ip(request)}", 30, 600)
+    check_rate(f"login:email:{email}", 10, 600)
     user = await db.users.find_one({"email": email, "active": True})
     dummy = "$2b$12$" + "x" * 53
     valid = pwd_context.verify(data.password, user["password_hash"] if user else dummy)
@@ -938,6 +983,7 @@ async def me(user: dict = Depends(get_current_user)):
 # =========================================================== VERIFICATION =====
 @api.post("/verify/document")
 async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)):
+    check_rate(f"verify:{user['id']}", 15, 3600)
     media_type = "image/jpeg"
     try:
         raw = base64.b64decode(data.image_base64)
@@ -1015,6 +1061,7 @@ class BarcodeIn(BaseModel):
 @api.post("/verify/license-barcode")
 async def verify_license_barcode(data: BarcodeIn, user: dict = Depends(get_current_user)):
     """Verify a license from the PDF417 barcode on its back (no AI, no photo)."""
+    check_rate(f"verify:{user['id']}", 15, 3600)
     extracted = parse_aamva(data.barcode)
     verdict = evaluate_license(
         {"readable": extracted["is_readable"], "full_name": extracted["full_name"],
@@ -1026,6 +1073,32 @@ async def verify_license_barcode(data: BarcodeIn, user: dict = Depends(get_curre
     return await _record_verification(
         user, "license", extracted, verdict["passed"], verdict["status"], verdict["expired"], verdict["note"], None
     )
+
+
+class ExtractIn(BaseModel):
+    image_base64: str = Field(max_length=12_000_000)
+
+
+@api.post("/extract/insurance")
+async def extract_insurance(data: ExtractIn, user: dict = Depends(require("owner", "admin"))):
+    """Read an insurance card/declarations page so the listing form can fill itself in.
+    Nothing is saved - the owner reviews the values and submits the listing as usual."""
+    check_rate(f"extract:{user['id']}", 30, 3600)
+    try:
+        raw = base64.b64decode(data.image_base64, validate=False)
+        media_type = _detect_image_type(raw)
+        extracted = await ai_extract("insurance", data.image_base64, media_type)
+    except Exception as e:
+        logger.error(f"insurance extract failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not read the document. Please retake a clear photo.")
+    exp = _parse_any_date(extracted.get("expiry_date"))
+    return {
+        "readable": bool(extracted.get("is_readable", False)),
+        "provider": (extracted.get("provider") or "").strip(),
+        "policy_number": (extracted.get("policy_number") or "").strip(),
+        "expiry_date": exp.isoformat() if exp else "",
+        "expired": bool(exp and exp < datetime.now(timezone.utc).date()),
+    }
 
 
 @api.get("/verify/status")
@@ -1044,12 +1117,46 @@ async def verify_status(user: dict = Depends(get_current_user)):
 
 
 # ================================================================ UPLOAD ======
+MAX_UPLOAD_BYTES = 60 * 1024 * 1024
+ALLOWED_UPLOAD_TYPES = {
+    "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
+    "image/heic": "heic", "image/heif": "heif",
+    "video/mp4": "mp4", "video/quicktime": "mov", "application/pdf": "pdf",
+}
+
+
+def sniff_upload_type(content: bytes) -> Optional[str]:
+    """Identify the real file type from its bytes (never trust the client's claim)."""
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    if content[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if content.startswith(b"%PDF"):
+        return "application/pdf"
+    if content[4:8] == b"ftyp":
+        brand = content[8:12]
+        if brand in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+            return "image/heic"
+        if brand == b"qt  ":
+            return "video/quicktime"
+        return "video/mp4"
+    return None
+
+
 @api.post("/upload")
 async def upload(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    content = await file.read()
-    ext = (file.filename or "file").split(".")[-1].lower()
-    path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.{ext}"
-    ctype = file.content_type or "application/octet-stream"
+    check_rate(f"upload:{user['id']}", 120, 3600)
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is too large (60 MB max)")
+    ctype = sniff_upload_type(content)
+    if not ctype:
+        raise HTTPException(status_code=400, detail="Unsupported file type. Upload a photo, video or PDF.")
+    path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.{ALLOWED_UPLOAD_TYPES[ctype]}"
     try:
         await put_object(path, content, ctype)
     except Exception as e:
@@ -1063,8 +1170,8 @@ async def upload(file: UploadFile = File(...), user: dict = Depends(get_current_
 async def decode_vin(vin: str):
     """Look up year/make/model from a VIN using NHTSA's free public vPIC API."""
     vin = vin.strip().upper()
-    if len(vin) != 17:
-        raise HTTPException(status_code=400, detail="VIN must be 17 characters")
+    if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin):
+        raise HTTPException(status_code=400, detail="VIN must be 17 letters/numbers (no I, O or Q)")
 
     def _fetch():
         resp = requests.get(
@@ -1096,16 +1203,31 @@ async def decode_vin(vin: str):
 
 
 @api.get("/files/{path:path}")
-async def files(path: str, token: Optional[str] = Query(None)):
-    rec = await db.uploads.find_one({"path": path})
-    if not rec:
+async def files(path: str, request: Request, token: Optional[str] = Query(None)):
+    # Identity documents (license / insurance photos) are private: only the person
+    # who uploaded them or an admin may open them. Everything else uploaded through
+    # /upload (rig photos, inspection media) stays viewable by link, as before.
+    private = await db.verifications.find_one({"storage_path": path}, {"_id": 0, "user_id": 1})
+    if private:
+        header = request.headers.get("authorization", "")
+        bearer_token = header[7:] if header.lower().startswith("bearer ") else None
+        uid = user_from_token(bearer_token or token)
+        viewer = await db.users.find_one({"id": uid, "active": True}, {"_id": 0, "id": 1, "role": 1}) if uid else None
+        if not viewer or (viewer["id"] != private["user_id"] and viewer["role"] != "admin"):
+            raise HTTPException(status_code=404, detail="File not found")
+    elif not await db.uploads.find_one({"path": path}):
         raise HTTPException(status_code=404, detail="File not found")
     try:
         content, ctype = await get_object(path)
     except Exception as e:
         logger.error(f"download failed: {e}")
         raise HTTPException(status_code=404, detail="File not found")
-    return Response(content=content, media_type=ctype)
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" if private else "public, max-age=86400"}
+    if ctype not in ALLOWED_UPLOAD_TYPES:
+        # Old files with an unexpected type are never rendered by the browser.
+        ctype = "application/octet-stream"
+        headers["Content-Disposition"] = "attachment"
+    return Response(content=content, media_type=ctype, headers=headers)
 
 
 # =============================================================== LISTINGS =====
@@ -1398,7 +1520,7 @@ async def list_listings(
     if kind:
         query["kind"] = kind
     if q:
-        query["title"] = {"$regex": q, "$options": "i"}
+        query["title"] = {"$regex": re.escape(q[:80]), "$options": "i"}
 
     # "Near me" search: sort by real distance from the renter's device location.
     if lat is not None and lng is not None:
@@ -2275,6 +2397,9 @@ async def pay_booking(bid: str, user: dict = Depends(get_current_user)):
 async def stripe_webhook(request: Request):
     """Stripe calls this when a checkout session completes. Register this URL
     (https://<your-railway-domain>/api/stripe/webhook) in the Stripe dashboard."""
+    if not STRIPE_WEBHOOK_SECRET:
+        # An empty secret would let anyone forge a valid signature.
+        raise HTTPException(status_code=503, detail="Webhook not configured")
     payload = await request.body()
     sig = request.headers.get("stripe-signature", "")
 
@@ -3676,10 +3801,29 @@ async def on_shutdown():
 
 
 app.include_router(api)
+
+_extra_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_ORIGINS = list({
+    FRONTEND_URL.rstrip("/"),
+    "https://truckxchange-frontend.vercel.app",
+    "http://localhost:8081", "http://localhost:19006", "http://localhost:3000",
+    *_extra_origins,
+})
+# The app authenticates with a bearer token (not cookies), and native apps ignore
+# CORS, so only the known web origins need to be allowed.
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response

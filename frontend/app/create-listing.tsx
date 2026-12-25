@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { View, StyleSheet, Pressable, ScrollView } from "react-native";
+import { View, StyleSheet, Pressable, ScrollView, Modal, Platform } from "react-native";
+import { CameraView, useCameraPermissions } from "expo-camera";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
@@ -74,8 +75,8 @@ export default function CreateListing() {
   const [error, setError] = useState("");
   const [vinLoading, setVinLoading] = useState(false);
 
-  const decodeVin = async () => {
-    const v = vin.trim().toUpperCase();
+  const decodeVin = async (override?: string) => {
+    const v = (typeof override === "string" ? override : vin).trim().toUpperCase();
     if (v.length !== 17) { setError("VIN must be exactly 17 characters"); return; }
     setError("");
     setVinLoading(true);
@@ -92,6 +93,59 @@ export default function CreateListing() {
       setError(e.message || "VIN lookup failed");
     } finally {
       setVinLoading(false);
+    }
+  };
+
+  // ---- scan-to-fill: VIN barcode and insurance card ----
+  const [scanningVin, setScanningVin] = useState(false);
+  const vinScanned = React.useRef(false);
+  const [camPerm, requestCamPerm] = useCameraPermissions();
+  const [insScanBusy, setInsScanBusy] = useState(false);
+  const [insScanMsg, setInsScanMsg] = useState("");
+
+  const openVinScanner = async () => {
+    setError("");
+    if (!camPerm?.granted) {
+      const r = await requestCamPerm();
+      if (!r.granted) { setError("Camera access is blocked. Enable it in Settings to scan."); return; }
+    }
+    vinScanned.current = false;
+    setScanningVin(true);
+  };
+
+  const onVinCode = (data: string) => {
+    if (vinScanned.current) return;
+    const m = (data || "").toUpperCase().replace(/[^A-Z0-9]/g, " ").match(/[A-HJ-NPR-Z0-9]{17}/);
+    if (!m) return; // keep scanning until a real VIN is seen
+    vinScanned.current = true;
+    setScanningVin(false);
+    setVin(m[0]);
+    decodeVin(m[0]);
+  };
+
+  const scanInsurance = async () => {
+    setError("");
+    setInsScanMsg("");
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) { setError("Camera access is blocked. Enable it in Settings to scan."); return; }
+      const res = await ImagePicker.launchCameraAsync({ mediaTypes: ["images"], quality: 0.7, base64: true });
+      if (res.canceled || !res.assets?.[0]?.base64) return;
+      setInsScanBusy(true);
+      const out = await apiFetch<{ readable: boolean; provider: string; policy_number: string; expiry_date: string; expired: boolean }>(
+        "/extract/insurance", { method: "POST", body: { image_base64: res.assets[0].base64 } }
+      );
+      if (!out.readable) { setError("Couldn't read that document. Retake a clear, well-lit photo of your insurance card."); return; }
+      if (out.provider) setInsProvider(out.provider);
+      if (out.policy_number) setInsPolicy(out.policy_number);
+      if (out.expiry_date) setInsExpiry(out.expiry_date);
+      setInsScanMsg(out.expired
+        ? "This policy appears to be expired. Please add a current policy."
+        : "Filled in from your card. Please check the details before publishing.");
+    } catch (e: any) {
+      setError(e.message || "Scan failed");
+    } finally {
+      setInsScanBusy(false);
     }
   };
 
@@ -240,10 +294,17 @@ export default function CreateListing() {
         </View>
         <View style={{ flexDirection: "row", gap: spacing.md, alignItems: "flex-end" }}>
           <View style={{ flex: 1 }}><Field label="VIN" placeholder="1FUJA6..." autoCapitalize="characters" maxLength={17} value={vin} onChangeText={setVin} /></View>
-          <Btn title={vinLoading ? "Looking up…" : "Decode VIN"} variant="secondary" onPress={decodeVin} loading={vinLoading} disabled={vin.trim().length !== 17} />
+          <Btn title={vinLoading ? "Looking up…" : "Decode VIN"} variant="secondary" onPress={() => decodeVin()} loading={vinLoading} disabled={vin.trim().length !== 17} />
         </View>
-        <Txt size={type.sm} color={colors.onSurfaceSecondary}>Enter a 17-character VIN and tap Decode to auto-fill year and make.</Txt>
+        {Platform.OS !== "web" ? (
+          <Btn title="Scan VIN barcode" icon="barcode-scan" variant="secondary" onPress={openVinScanner} testID="scan-vin-btn" />
+        ) : null}
+        <Txt size={type.sm} color={colors.onSurfaceSecondary}>Scan the barcode on the driver-door sticker, or type the 17-character VIN and tap Decode to auto-fill year and make.</Txt>
         <Field label="Plate" placeholder="TX-RIG100" autoCapitalize="characters" value={plate} onChangeText={setPlate} />
+        {Platform.OS !== "web" ? (
+          <Btn title="Scan insurance card to fill in" icon="camera" variant="secondary" onPress={scanInsurance} loading={insScanBusy} testID="scan-insurance-btn" />
+        ) : null}
+        {insScanMsg ? <Txt size={type.sm} color={colors.onSurfaceSecondary}>{insScanMsg}</Txt> : null}
         <Field label="Insurance provider" placeholder="e.g. Progressive Commercial" value={insProvider} onChangeText={setInsProvider} testID="input-ins-provider" />
         <View style={{ flexDirection: "row", gap: spacing.md }}>
           <View style={{ flex: 1 }}><Field label="Policy #" placeholder="POL-000123" value={insPolicy} onChangeText={setInsPolicy} testID="input-ins-policy" /></View>
@@ -256,6 +317,21 @@ export default function CreateListing() {
         ) : null}
         <Btn title="Publish Listing" icon="check" onPress={submit} loading={busy} testID="publish-btn" />
       </KeyboardAwareScrollView>
+
+      <Modal visible={scanningVin} animationType="slide" onRequestClose={() => setScanningVin(false)}>
+        <View style={{ flex: 1, backgroundColor: "#000" }}>
+          <CameraView
+            style={{ flex: 1 }}
+            facing="back"
+            barcodeScannerSettings={{ barcodeTypes: ["code39", "code128", "datamatrix", "qr", "pdf417"] }}
+            onBarcodeScanned={(e) => onVinCode(e.data)}
+          />
+          <View style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: spacing.lg, gap: spacing.md, paddingBottom: insets.bottom + spacing.lg, backgroundColor: "rgba(0,0,0,0.6)" }}>
+            <Txt weight="bold" color="#fff" style={{ textAlign: "center" }}>Point at the VIN barcode on the driver-door sticker</Txt>
+            <Btn title="Cancel" variant="secondary" onPress={() => setScanningVin(false)} />
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }

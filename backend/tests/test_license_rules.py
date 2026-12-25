@@ -81,3 +81,43 @@ def test_parse_canadian_barcode_date_order():
 
 def test_non_license_barcode_not_readable():
     assert not parse_aamva("https://example.com/promo")["is_readable"]
+
+
+# ---- security helpers (same loading trick: pure functions only) ----
+import time
+from collections import defaultdict, deque
+
+_SEC = SRC[SRC.index("# ------------------------------------------------------------ rate limiting ---"):
+           SRC.index("# Owner subscriptions are now RigRent's only revenue source")]
+_UP = SRC[SRC.index("MAX_UPLOAD_BYTES ="):SRC.index('@api.post("/upload")')]
+
+
+class _HTTPException(Exception):
+    def __init__(self, status_code, detail):
+        self.status_code, self.detail = status_code, detail
+
+
+_ns2 = {"defaultdict": defaultdict, "deque": deque, "time": time, "Optional": Optional,
+        "HTTPException": _HTTPException, "Request": object, "jwt": None, "JWT_SECRET": "x", "JWT_ALGO": "HS256"}
+exec(_SEC, _ns2)
+exec(_UP, _ns2)
+
+
+def test_rate_limit_blocks_after_limit():
+    import pytest
+    for _ in range(3):
+        _ns2["check_rate"]("t:a", 3, 60)
+    with pytest.raises(_HTTPException) as e:
+        _ns2["check_rate"]("t:a", 3, 60)
+    assert e.value.status_code == 429
+    _ns2["check_rate"]("t:other", 3, 60)  # separate key unaffected
+
+
+def test_upload_sniffing():
+    sniff = _ns2["sniff_upload_type"]
+    assert sniff(b"\xff\xd8\xff\xe0abc") == "image/jpeg"
+    assert sniff(b"\x89PNG\r\n\x1a\nabc") == "image/png"
+    assert sniff(b"%PDF-1.7 ...") == "application/pdf"
+    assert sniff(b"\x00\x00\x00\x18ftypmp42....") == "video/mp4"
+    assert sniff(b"<html><script>alert(1)</script>") is None
+    assert sniff(b"MZ\x90\x00 fake exe") is None

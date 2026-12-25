@@ -41,7 +41,13 @@ export async function apiFetch<T = any>(path: string, opts: Options = {}): Promi
   }
   if (!res.ok) {
     const detail = (data && data.detail) || "Something went wrong";
-    throw new Error(typeof detail === "string" ? detail : "Request failed");
+    // FastAPI validation errors arrive as a list of {msg, loc}; show the first readable one.
+    const first = Array.isArray(detail) ? detail[0] : null;
+    const field = first?.loc?.[first.loc.length - 1];
+    const friendly = first?.msg
+      ? (field === "password" ? "Password must be at least 8 characters." : `${field ? field + ": " : ""}${first.msg}`)
+      : "Request failed";
+    throw new Error(typeof detail === "string" ? detail : friendly);
   }
   return data as T;
 }
