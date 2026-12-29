@@ -3,10 +3,15 @@ import re
 import json
 import uuid
 import base64
+import hashlib
+import hmac
+import smtplib
+import ssl
 import logging
 import secrets
 import time
 from collections import defaultdict, deque
+from email.message import EmailMessage
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Literal
@@ -277,7 +282,24 @@ class MessageIn(BaseModel):
 
 
 class DeleteAccountIn(BaseModel):
-    password: str
+    password: Optional[str] = None  # not required for accounts created with Sign in with Apple
+
+
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordIn(BaseModel):
+    email: EmailStr
+    code: str = Field(min_length=6, max_length=6)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class AppleLoginIn(BaseModel):
+    identity_token: str = Field(max_length=4000)
+    authorization_code: Optional[str] = Field(default=None, max_length=2000)
+    full_name: Optional[str] = Field(default=None, max_length=120)
+    role: Optional[Literal["renter", "owner", "vendor"]] = None
 
 
 class PushTokenIn(BaseModel):
@@ -380,6 +402,7 @@ def public_user(u: dict) -> dict:
         "name": u["name"],
         "email": u["email"],
         "role": u["role"],
+        "has_password": u.get("password_set", True) is not False,
         "license_verified": u.get("license_verified", False),
         "insurance_verified": u.get("insurance_verified", False),
         "license_info": u.get("license_info"),
@@ -973,6 +996,228 @@ async def login(data: LoginIn, request: Request):
     if not user or not valid:
         raise HTTPException(status_code=401, detail="Incorrect email or password")
     return {"token": make_token(user["id"]), "user": public_user(user)}
+
+
+# ------------------------------------------------ forgot password + email ----
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+MAIL_FROM = os.environ.get("MAIL_FROM", "") or SMTP_USER
+RESET_CODE_MINUTES = 15
+RESET_MAX_ATTEMPTS = 5
+
+
+def email_configured() -> bool:
+    return bool(SMTP_HOST and MAIL_FROM)
+
+
+def _send_email_blocking(to: str, subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["From"] = f"RigRent <{MAIL_FROM}>"
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    ctx = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=20) as srv:
+            if SMTP_USER:
+                srv.login(SMTP_USER, SMTP_PASSWORD)
+            srv.send_message(msg)
+    else:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as srv:
+            srv.starttls(context=ctx)
+            if SMTP_USER:
+                srv.login(SMTP_USER, SMTP_PASSWORD)
+            srv.send_message(msg)
+
+
+async def send_email(to: str, subject: str, body: str) -> bool:
+    if not email_configured():
+        logger.error("Email is not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD, MAIL_FROM)")
+        return False
+    try:
+        await run_in_threadpool(_send_email_blocking, to, subject, body)
+        return True
+    except Exception as e:
+        logger.error(f"send_email failed: {e}")
+        return False
+
+
+def _reset_code_hash(user_id: str, code: str) -> str:
+    return hmac.new(JWT_SECRET.encode(), f"{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+@api.post("/auth/forgot-password")
+async def forgot_password(data: ForgotPasswordIn, request: Request):
+    """Emails a 6-digit code. Always answers the same way so it can't be used
+    to find out which emails have accounts."""
+    email = data.email.lower().strip()
+    check_rate(f"forgot:ip:{client_ip(request)}", 10, 3600)
+    check_rate(f"forgot:email:{email}", 3, 3600)
+    user = await db.users.find_one({"email": email, "active": True})
+    if user:
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        await db.password_resets.delete_many({"user_id": user["id"]})
+        await db.password_resets.insert_one({
+            "user_id": user["id"],
+            "code_hash": _reset_code_hash(user["id"], code),
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=RESET_CODE_MINUTES)).isoformat(),
+            "attempts": 0,
+        })
+        await send_email(
+            email,
+            "Your RigRent password reset code",
+            f"Your RigRent password reset code is {code}.\n\n"
+            f"It expires in {RESET_CODE_MINUTES} minutes. If you didn't ask to reset your password, "
+            "you can ignore this email - your password has not changed.",
+        )
+    return {"ok": True, "message": "If an account exists for that email, we've sent a 6-digit code."}
+
+
+@api.post("/auth/reset-password")
+async def reset_password(data: ResetPasswordIn, request: Request):
+    email = data.email.lower().strip()
+    check_rate(f"reset:ip:{client_ip(request)}", 20, 3600)
+    bad = HTTPException(status_code=400, detail="That code is incorrect or has expired. Request a new one.")
+    user = await db.users.find_one({"email": email, "active": True})
+    if not user:
+        raise bad
+    rec = await db.password_resets.find_one({"user_id": user["id"]})
+    if not rec:
+        raise bad
+    if datetime.fromisoformat(rec["expires_at"]) < datetime.now(timezone.utc) or rec.get("attempts", 0) >= RESET_MAX_ATTEMPTS:
+        await db.password_resets.delete_many({"user_id": user["id"]})
+        raise bad
+    if not hmac.compare_digest(rec["code_hash"], _reset_code_hash(user["id"], data.code)):
+        await db.password_resets.update_one({"user_id": user["id"]}, {"$inc": {"attempts": 1}})
+        raise bad
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {"password_hash": pwd_context.hash(data.password), "password_set": True, "password_changed_at": now_iso()}},
+    )
+    await db.password_resets.delete_many({"user_id": user["id"]})
+    return {"ok": True}
+
+
+# ----------------------------------------------------- Sign in with Apple -----
+APPLE_BUNDLE_ID = os.environ.get("APPLE_BUNDLE_ID", "com.rigrent.app")
+APPLE_TEAM_ID = os.environ.get("APPLE_TEAM_ID", "")
+APPLE_KEY_ID = os.environ.get("APPLE_KEY_ID", "")
+APPLE_PRIVATE_KEY = os.environ.get("APPLE_PRIVATE_KEY", "").replace("\\n", "\n")
+_apple_jwks = None
+
+
+def _verify_apple_token(identity_token: str) -> dict:
+    """Check Apple's signature, audience (our app) and issuer. Raises on any failure."""
+    global _apple_jwks
+    if _apple_jwks is None:
+        _apple_jwks = jwt.PyJWKClient("https://appleid.apple.com/auth/keys")
+    key = _apple_jwks.get_signing_key_from_jwt(identity_token).key
+    return jwt.decode(
+        identity_token, key, algorithms=["RS256"],
+        audience=APPLE_BUNDLE_ID, issuer="https://appleid.apple.com",
+    )
+
+
+def apple_revoke_configured() -> bool:
+    return bool(APPLE_TEAM_ID and APPLE_KEY_ID and APPLE_PRIVATE_KEY)
+
+
+def _apple_client_secret() -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {"iss": APPLE_TEAM_ID, "iat": now, "exp": now + timedelta(minutes=10),
+         "aud": "https://appleid.apple.com", "sub": APPLE_BUNDLE_ID},
+        APPLE_PRIVATE_KEY, algorithm="ES256", headers={"kid": APPLE_KEY_ID},
+    )
+
+
+def _apple_token_call(path: str, data: dict) -> dict:
+    resp = requests.post(f"https://appleid.apple.com/auth/{path}",
+                         data={"client_id": APPLE_BUNDLE_ID, "client_secret": _apple_client_secret(), **data}, timeout=20)
+    resp.raise_for_status()
+    return resp.json() if resp.content else {}
+
+
+async def apple_exchange_code(code: str) -> Optional[str]:
+    """Trade the one-time authorization code for a refresh token (needed later to revoke)."""
+    if not apple_revoke_configured():
+        return None
+    try:
+        out = await run_in_threadpool(_apple_token_call, "token", {"grant_type": "authorization_code", "code": code})
+        return out.get("refresh_token")
+    except Exception as e:
+        logger.error(f"apple code exchange failed: {e}")
+        return None
+
+
+async def apple_revoke(refresh_token: Optional[str]) -> None:
+    """Apple requires revoking Sign in with Apple tokens when an account is deleted."""
+    if not refresh_token or not apple_revoke_configured():
+        return
+    try:
+        await run_in_threadpool(_apple_token_call, "revoke", {"token": refresh_token, "token_type_hint": "refresh_token"})
+    except Exception as e:
+        logger.error(f"apple revoke failed: {e}")
+
+
+@api.post("/auth/apple")
+async def apple_login(data: AppleLoginIn, request: Request):
+    check_rate(f"apple:{client_ip(request)}", 30, 600)
+    try:
+        claims = await run_in_threadpool(_verify_apple_token, data.identity_token)
+    except Exception as e:
+        logger.error(f"apple token rejected: {e}")
+        raise HTTPException(status_code=401, detail="Apple sign-in couldn't be verified. Please try again.")
+    sub = claims["sub"]
+    email = (claims.get("email") or "").lower().strip()
+    email_verified = str(claims.get("email_verified", "")).lower() in ("true", "1")
+
+    user = await db.users.find_one({"apple_sub": sub})
+    if not user and email and email_verified:
+        existing = await db.users.find_one({"email": email})
+        if existing:
+            if existing.get("role") == "admin":
+                raise HTTPException(status_code=403, detail="Administrator accounts must sign in with their password.")
+            await db.users.update_one({"id": existing["id"]}, {"$set": {"apple_sub": sub}})
+            user = {**existing, "apple_sub": sub}
+    if user and not user.get("active", True):
+        raise HTTPException(status_code=403, detail="This account is closed.")
+
+    if not user:
+        if not data.role:
+            raise HTTPException(status_code=409, detail="role_required")
+        if not email:
+            raise HTTPException(status_code=400, detail="Apple didn't share an email address. Please try again or register with email.")
+        user = {
+            "id": str(uuid.uuid4()),
+            "name": (data.full_name or "").strip() or "Apple user",
+            "email": email,
+            "password_hash": pwd_context.hash(secrets.token_urlsafe(32)),
+            "password_set": False,
+            "auth_provider": "apple",
+            "apple_sub": sub,
+            "role": data.role,
+            "active": True,
+            "license_verified": False,
+            "insurance_verified": False,
+            "license_info": None,
+            "insurance_info": None,
+            "license_status": "not_submitted",
+            "insurance_status": "not_submitted",
+            "license_note": None,
+            "insurance_note": None,
+            "created_at": now_iso(),
+        }
+        await db.users.insert_one(dict(user))
+
+    if data.authorization_code:
+        refresh = await apple_exchange_code(data.authorization_code)
+        if refresh:
+            await db.users.update_one({"id": user["id"]}, {"$set": {"apple_refresh_token": refresh}})
+    return {"token": make_token(user["id"]), "user": public_user(user)}
+
 
 
 @api.get("/auth/me")
@@ -2843,6 +3088,7 @@ _USER_FIELDS_TO_ERASE = [
     "stripe_account_id", "stripe_customer_id",
     "subscription_id", "subscription_item_id", "subscription_tier",
     "driver_subscription_id", "driver_subscription_item_id",
+    "apple_sub", "apple_refresh_token", "password_set", "auth_provider",
 ]
 
 
@@ -2861,8 +3107,9 @@ async def delete_account(data: DeleteAccountIn, user: dict = Depends(get_current
     uid = user["id"]
     if user["role"] == "admin":
         raise HTTPException(status_code=403, detail="Administrator accounts can't be deleted from the app. Contact support.")
-    if not user.get("password_hash") or not pwd_context.verify(data.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect password")
+    if user.get("password_set", True) is not False:  # Apple-only accounts have no password to check
+        if not data.password or not user.get("password_hash") or not pwd_context.verify(data.password, user["password_hash"]):
+            raise HTTPException(status_code=401, detail="Incorrect password")
 
     # 1. Never strand a trip in progress, a payment, or an unresolved dispute.
     party = {"$or": [{"owner_id": uid}, {"renter_id": uid}]}
@@ -2873,6 +3120,9 @@ async def delete_account(data: DeleteAccountIn, user: dict = Depends(get_current
             status_code=409,
             detail="Finish or cancel your approved/active bookings and resolve any open disputes before deleting your account.",
         )
+
+    # 1b. Apple requires revoking the Sign in with Apple link when an account is deleted.
+    await apple_revoke(user.get("apple_refresh_token"))
 
     # 2. Stop all billing first — never delete someone who is still being charged.
     #    Each id is cleared as soon as its subscription is gone, so a retry

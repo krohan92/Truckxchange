@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { View, StyleSheet, Pressable, Dimensions, Linking } from "react-native";
+import { View, StyleSheet, Pressable, Dimensions, Linking, Platform } from "react-native";
+import * as AppleAuthentication from "expo-apple-authentication";
 import { Image } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -20,7 +21,8 @@ export default function Auth() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { t, i18n } = useTranslation();
-  const { login, register, loginAs } = useAuth();
+  const { login, register, loginAs, loginWithApple } = useAuth();
+  const [applePending, setApplePending] = useState<{ identityToken: string; authorizationCode?: string | null; fullName?: string } | null>(null);
   const [mode, setMode] = useState<"login" | "register">("login");
   const [role, setRole] = useState("renter");
   const [name, setName] = useState("");
@@ -46,6 +48,47 @@ export default function Auth() {
       setError(e.message || t("auth.errorGeneric"));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const finishApple = async (cred: { identityToken: string; authorizationCode?: string | null; fullName?: string }, chosenRole?: string) => {
+    setError("");
+    setBusy(true);
+    try {
+      await loginWithApple({ ...cred, role: chosenRole });
+      setApplePending(null);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      router.replace("/(tabs)");
+    } catch (e: any) {
+      if (e?.message === "role_required") {
+        // brand-new Apple account: ask what kind of account, then reuse this sign-in
+        setApplePending(cred);
+        setMode("register");
+        setError("Choose your account type below, then tap Continue with Apple.");
+      } else {
+        setError(e.message || t("auth.errorGeneric"));
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const signInWithApple = async () => {
+    setError("");
+    try {
+      const c = await AppleAuthentication.signInAsync({
+        requestedScopes: [AppleAuthentication.AppleAuthenticationScope.FULL_NAME, AppleAuthentication.AppleAuthenticationScope.EMAIL],
+      });
+      if (!c.identityToken) throw new Error("Apple did not return a sign-in token.");
+      const fullName = [c.fullName?.givenName, c.fullName?.familyName].filter(Boolean).join(" ");
+      await finishApple(
+        { identityToken: c.identityToken, authorizationCode: c.authorizationCode, fullName: fullName || undefined },
+        mode === "register" ? role : undefined
+      );
+    } catch (e: any) {
+      if (e?.code === "ERR_REQUEST_CANCELED") return; // user closed the Apple sheet
+      setError(e?.message || t("auth.errorGeneric"));
     }
   };
 
@@ -143,11 +186,15 @@ export default function Auth() {
           </View>
         )}
 
-        {mode === "register" && (
+        {mode === "register" && !applePending && (
           <Field label={t("auth.fullName")} placeholder={t("auth.fullNamePlaceholder")} value={name} onChangeText={setName} testID="input-name" />
         )}
-        <Field label={t("auth.email")} placeholder={t("auth.emailPlaceholder")} autoCapitalize="none" keyboardType="email-address" value={email} onChangeText={setEmail} testID="input-email" />
-        <Field label={t("auth.password")} placeholder="••••••••" secureTextEntry value={password} onChangeText={setPassword} testID="input-password" />
+        {!applePending ? (
+          <>
+            <Field label={t("auth.email")} placeholder={t("auth.emailPlaceholder")} autoCapitalize="none" keyboardType="email-address" value={email} onChangeText={setEmail} testID="input-email" />
+            <Field label={t("auth.password")} placeholder="••••••••" secureTextEntry value={password} onChangeText={setPassword} testID="input-password" />
+          </>
+        ) : null}
 
         {error ? (
           <View style={styles.errorBox}>
@@ -156,7 +203,34 @@ export default function Auth() {
           </View>
         ) : null}
 
-        <Btn title={mode === "login" ? t("auth.signIn") : t("auth.createAccount")} onPress={submit} loading={busy} testID="submit-auth" />
+        {mode === "login" ? (
+          <Pressable testID="forgot-link" onPress={() => router.push("/forgot-password")} style={{ alignSelf: "flex-end", paddingVertical: 4 }}>
+            <Txt size={type.sm} color={colors.brand} weight="bold">{t("auth.forgotPassword", "Forgot password?")}</Txt>
+          </Pressable>
+        ) : null}
+
+        {applePending ? (
+          <Btn title="Continue with Apple" icon="apple" onPress={() => finishApple(applePending, role)} loading={busy} testID="apple-continue" />
+        ) : (
+          <Btn title={mode === "login" ? t("auth.signIn") : t("auth.createAccount")} onPress={submit} loading={busy} testID="submit-auth" />
+        )}
+
+        {Platform.OS === "ios" && !applePending ? (
+          <>
+            <View style={styles.divider}>
+              <View style={styles.line} />
+              <Txt size={type.sm} color={colors.onSurfaceSecondary}>{t("auth.or", "or")}</Txt>
+              <View style={styles.line} />
+            </View>
+            <AppleAuthentication.AppleAuthenticationButton
+              buttonType={mode === "login" ? AppleAuthentication.AppleAuthenticationButtonType.SIGN_IN : AppleAuthentication.AppleAuthenticationButtonType.SIGN_UP}
+              buttonStyle={AppleAuthentication.AppleAuthenticationButtonStyle.WHITE}
+              cornerRadius={radius.md}
+              style={{ height: 48 }}
+              onPress={signInWithApple}
+            />
+          </>
+        ) : null}
 
         {__DEV__ ? (
           <>
