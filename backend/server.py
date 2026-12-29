@@ -20,7 +20,7 @@ import jwt
 import requests
 import stripe
 from dateutil import parser as dateparser
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query, Request
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, BackgroundTasks
 from fastapi.responses import Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -1004,12 +1004,35 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 MAIL_FROM = os.environ.get("MAIL_FROM", "") or SMTP_USER
+# Web-API senders (HTTPS) - use one of these when the host blocks SMTP, as Railway does.
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 RESET_CODE_MINUTES = 15
 RESET_MAX_ATTEMPTS = 5
 
 
 def email_configured() -> bool:
-    return bool(SMTP_HOST and MAIL_FROM)
+    return bool(MAIL_FROM and (BREVO_API_KEY or RESEND_API_KEY or SMTP_HOST))
+
+
+def _send_via_api(to: str, subject: str, body: str) -> None:
+    if BREVO_API_KEY:
+        resp = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
+            json={"sender": {"name": "RigRent", "email": MAIL_FROM}, "to": [{"email": to}],
+                  "subject": subject, "textContent": body},
+            timeout=15,
+        )
+    else:
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {RESEND_API_KEY}", "content-type": "application/json"},
+            json={"from": f"RigRent <{MAIL_FROM}>", "to": [to], "subject": subject, "text": body},
+            timeout=15,
+        )
+    if resp.status_code >= 300:
+        raise RuntimeError(f"email API {resp.status_code}: {resp.text[:300]}")
 
 
 def _send_email_blocking(to: str, subject: str, body: str) -> None:
@@ -1020,12 +1043,12 @@ def _send_email_blocking(to: str, subject: str, body: str) -> None:
     msg.set_content(body)
     ctx = ssl.create_default_context()
     if SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=20) as srv:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=12) as srv:
             if SMTP_USER:
                 srv.login(SMTP_USER, SMTP_PASSWORD)
             srv.send_message(msg)
     else:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as srv:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=12) as srv:
             srv.starttls(context=ctx)
             if SMTP_USER:
                 srv.login(SMTP_USER, SMTP_PASSWORD)
@@ -1034,10 +1057,13 @@ def _send_email_blocking(to: str, subject: str, body: str) -> None:
 
 async def send_email(to: str, subject: str, body: str) -> bool:
     if not email_configured():
-        logger.error("Email is not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD, MAIL_FROM)")
+        logger.error("Email is not configured (set MAIL_FROM plus BREVO_API_KEY, RESEND_API_KEY or SMTP_*)")
         return False
     try:
-        await run_in_threadpool(_send_email_blocking, to, subject, body)
+        if BREVO_API_KEY or RESEND_API_KEY:
+            await run_in_threadpool(_send_via_api, to, subject, body)
+        else:
+            await run_in_threadpool(_send_email_blocking, to, subject, body)
         return True
     except Exception as e:
         logger.error(f"send_email failed: {e}")
@@ -1049,7 +1075,7 @@ def _reset_code_hash(user_id: str, code: str) -> str:
 
 
 @api.post("/auth/forgot-password")
-async def forgot_password(data: ForgotPasswordIn, request: Request):
+async def forgot_password(data: ForgotPasswordIn, request: Request, background: BackgroundTasks):
     """Emails a 6-digit code. Always answers the same way so it can't be used
     to find out which emails have accounts."""
     email = data.email.lower().strip()
@@ -1065,7 +1091,9 @@ async def forgot_password(data: ForgotPasswordIn, request: Request):
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=RESET_CODE_MINUTES)).isoformat(),
             "attempts": 0,
         })
-        await send_email(
+        # Send after replying, so a slow mail server never makes the app wait.
+        background.add_task(
+            send_email,
             email,
             "Your RigRent password reset code",
             f"Your RigRent password reset code is {code}.\n\n"
