@@ -140,3 +140,27 @@ def test_apple_rejects_wrong_audience_and_garbage(apple):
     forged = jwt.encode({"iss": "https://appleid.apple.com", "aud": "com.rigrent.app", "sub": "x", "exp": int(time.time()) + 60},
                         rsa.generate_private_key(public_exponent=65537, key_size=2048), algorithm="RS256")
     assert c.post("/api/auth/apple", json={"identity_token": forged, "role": "renter"}).status_code == 401
+
+
+def test_email_uses_brevo_api_when_key_set(monkeypatch):
+    calls = []
+    class R:
+        status_code = 201
+        text = "ok"
+    monkeypatch.setattr(server, "BREVO_API_KEY", "k")
+    monkeypatch.setattr(server, "MAIL_FROM", "me@gmail.com")
+    monkeypatch.setattr(server.requests, "post", lambda url, **kw: calls.append((url, kw)) or R())
+    assert asyncio.run(server.send_email("a@b.com", "Subj", "Body")) is True
+    url, kw = calls[0]
+    assert url == "https://api.brevo.com/v3/smtp/email" and kw["json"]["to"] == [{"email": "a@b.com"}]
+    assert kw["headers"]["api-key"] == "k"
+
+
+def test_email_api_error_is_reported_not_raised(monkeypatch):
+    class R:
+        status_code = 401
+        text = "unauthorized"
+    monkeypatch.setattr(server, "BREVO_API_KEY", "bad")
+    monkeypatch.setattr(server, "MAIL_FROM", "me@gmail.com")
+    monkeypatch.setattr(server.requests, "post", lambda *a, **k: R())
+    assert asyncio.run(server.send_email("a@b.com", "S", "B")) is False

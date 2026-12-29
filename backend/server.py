@@ -1004,12 +1004,35 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 MAIL_FROM = os.environ.get("MAIL_FROM", "") or SMTP_USER
+# Web-API senders (HTTPS) - use one of these when the host blocks SMTP, as Railway does.
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 RESET_CODE_MINUTES = 15
 RESET_MAX_ATTEMPTS = 5
 
 
 def email_configured() -> bool:
-    return bool(SMTP_HOST and MAIL_FROM)
+    return bool(MAIL_FROM and (BREVO_API_KEY or RESEND_API_KEY or SMTP_HOST))
+
+
+def _send_via_api(to: str, subject: str, body: str) -> None:
+    if BREVO_API_KEY:
+        resp = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"api-key": BREVO_API_KEY, "accept": "application/json", "content-type": "application/json"},
+            json={"sender": {"name": "RigRent", "email": MAIL_FROM}, "to": [{"email": to}],
+                  "subject": subject, "textContent": body},
+            timeout=15,
+        )
+    else:
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {RESEND_API_KEY}", "content-type": "application/json"},
+            json={"from": f"RigRent <{MAIL_FROM}>", "to": [to], "subject": subject, "text": body},
+            timeout=15,
+        )
+    if resp.status_code >= 300:
+        raise RuntimeError(f"email API {resp.status_code}: {resp.text[:300]}")
 
 
 def _send_email_blocking(to: str, subject: str, body: str) -> None:
@@ -1034,10 +1057,13 @@ def _send_email_blocking(to: str, subject: str, body: str) -> None:
 
 async def send_email(to: str, subject: str, body: str) -> bool:
     if not email_configured():
-        logger.error("Email is not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD, MAIL_FROM)")
+        logger.error("Email is not configured (set MAIL_FROM plus BREVO_API_KEY, RESEND_API_KEY or SMTP_*)")
         return False
     try:
-        await run_in_threadpool(_send_email_blocking, to, subject, body)
+        if BREVO_API_KEY or RESEND_API_KEY:
+            await run_in_threadpool(_send_via_api, to, subject, body)
+        else:
+            await run_in_threadpool(_send_email_blocking, to, subject, body)
         return True
     except Exception as e:
         logger.error(f"send_email failed: {e}")
