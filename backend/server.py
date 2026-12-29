@@ -20,7 +20,7 @@ import jwt
 import requests
 import stripe
 from dateutil import parser as dateparser
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query, Request
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, BackgroundTasks
 from fastapi.responses import Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -1020,12 +1020,12 @@ def _send_email_blocking(to: str, subject: str, body: str) -> None:
     msg.set_content(body)
     ctx = ssl.create_default_context()
     if SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=20) as srv:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=12) as srv:
             if SMTP_USER:
                 srv.login(SMTP_USER, SMTP_PASSWORD)
             srv.send_message(msg)
     else:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as srv:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=12) as srv:
             srv.starttls(context=ctx)
             if SMTP_USER:
                 srv.login(SMTP_USER, SMTP_PASSWORD)
@@ -1049,7 +1049,7 @@ def _reset_code_hash(user_id: str, code: str) -> str:
 
 
 @api.post("/auth/forgot-password")
-async def forgot_password(data: ForgotPasswordIn, request: Request):
+async def forgot_password(data: ForgotPasswordIn, request: Request, background: BackgroundTasks):
     """Emails a 6-digit code. Always answers the same way so it can't be used
     to find out which emails have accounts."""
     email = data.email.lower().strip()
@@ -1065,7 +1065,9 @@ async def forgot_password(data: ForgotPasswordIn, request: Request):
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=RESET_CODE_MINUTES)).isoformat(),
             "attempts": 0,
         })
-        await send_email(
+        # Send after replying, so a slow mail server never makes the app wait.
+        background.add_task(
+            send_email,
             email,
             "Your RigRent password reset code",
             f"Your RigRent password reset code is {code}.\n\n"
