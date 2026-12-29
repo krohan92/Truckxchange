@@ -31,6 +31,7 @@ export type User = {
     last_location?: { type: "Point"; coordinates: [number, number] };
     last_location_at?: string;
   };
+  has_password?: boolean;
   subscription_status?: "none" | "active" | "past_due" | "unpaid" | "incomplete_expired" | "canceled";
   subscription_tier?: "starter" | "growth" | "enterprise" | null;
 };
@@ -40,6 +41,7 @@ type AuthCtx = {
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string, role: string) => Promise<void>;
+  loginWithApple: (p: { identityToken: string; authorizationCode?: string | null; fullName?: string; role?: string }) => Promise<void>;
   loginAs: (role: "renter" | "owner" | "vendor" | "admin") => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -106,6 +108,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(res.user);
   };
 
+  const loginWithApple = async (p: { identityToken: string; authorizationCode?: string | null; fullName?: string; role?: string }) => {
+    const res = await apiFetch<{ token: string; user: User }>("/auth/apple", {
+      method: "POST",
+      auth: false,
+      body: {
+        identity_token: p.identityToken,
+        authorization_code: p.authorizationCode || undefined,
+        full_name: p.fullName || undefined,
+        role: p.role || undefined,
+      },
+    });
+    await setToken(res.token);
+    setUser(res.user);
+  };
+
   const logout = async () => {
     await clearToken();
     setUser(null);
@@ -119,7 +136,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <Ctx.Provider value={{ user, loading, login, register, loginAs, logout, refresh }}>
+    <Ctx.Provider value={{ user, loading, login, register, loginWithApple, loginAs, logout, refresh }}>
       {children}
     </Ctx.Provider>
   );

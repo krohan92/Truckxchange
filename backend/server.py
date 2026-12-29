@@ -3,7 +3,15 @@ import re
 import json
 import uuid
 import base64
+import hashlib
+import hmac
+import smtplib
+import ssl
 import logging
+import secrets
+import time
+from collections import defaultdict, deque
+from email.message import EmailMessage
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Literal
@@ -30,9 +38,14 @@ mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "rigrent-dev-secret-change-me")
-if JWT_SECRET == "rigrent-dev-secret-change-me":
-    logging.getLogger("rigrent").error("JWT_SECRET is not set - using an insecure default. Set it in the environment!")
+JWT_SECRET = os.environ.get("JWT_SECRET", "")
+if len(JWT_SECRET) < 32:
+    # Never fall back to a publicly known secret (anyone could forge admin tokens).
+    # A random per-process secret is safe but logs everyone out on each restart.
+    logging.getLogger("rigrent").error(
+        "JWT_SECRET is missing or shorter than 32 characters - using a random temporary secret. "
+        "Set a long JWT_SECRET in the environment so logins survive restarts!")
+    JWT_SECRET = secrets.token_urlsafe(48)
 JWT_ALGO = "HS256"
 TOKEN_DAYS = 30
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -84,7 +97,7 @@ Role = Literal["renter", "owner", "vendor", "admin"]
 class RegisterIn(BaseModel):
     name: str
     email: EmailStr
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
     role: Role = "renter"
 
 
@@ -95,7 +108,7 @@ class LoginIn(BaseModel):
 
 class VerifyIn(BaseModel):
     doc_type: Literal["license", "insurance"]
-    image_base64: str
+    image_base64: str = Field(max_length=12_000_000)  # ~9 MB image
 
 
 class ListingIn(BaseModel):
@@ -269,7 +282,24 @@ class MessageIn(BaseModel):
 
 
 class DeleteAccountIn(BaseModel):
-    password: str
+    password: Optional[str] = None  # not required for accounts created with Sign in with Apple
+
+
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordIn(BaseModel):
+    email: EmailStr
+    code: str = Field(min_length=6, max_length=6)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class AppleLoginIn(BaseModel):
+    identity_token: str = Field(max_length=4000)
+    authorization_code: Optional[str] = Field(default=None, max_length=2000)
+    full_name: Optional[str] = Field(default=None, max_length=120)
+    role: Optional[Literal["renter", "owner", "vendor"]] = None
 
 
 class PushTokenIn(BaseModel):
@@ -372,6 +402,7 @@ def public_user(u: dict) -> dict:
         "name": u["name"],
         "email": u["email"],
         "role": u["role"],
+        "has_password": u.get("password_set", True) is not False,
         "license_verified": u.get("license_verified", False),
         "insurance_verified": u.get("insurance_verified", False),
         "license_info": u.get("license_info"),
@@ -427,6 +458,40 @@ def require(*roles: str):
             raise HTTPException(status_code=403, detail="Insufficient permissions")
         return user
     return dep
+
+
+# ------------------------------------------------------------ rate limiting ---
+_RATE: dict = defaultdict(deque)
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_rate(key: str, limit: int, window_s: int) -> None:
+    """Sliding-window limiter (in-memory; fine for one Railway instance)."""
+    now = time.monotonic()
+    q = _RATE[key]
+    while q and now - q[0] > window_s:
+        q.popleft()
+    if len(q) >= limit:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait a few minutes and try again.")
+    q.append(now)
+    if len(_RATE) > 20000:  # keep memory bounded
+        for k in [k for k, v in _RATE.items() if not v or now - v[-1] > 3600]:
+            _RATE.pop(k, None)
+
+
+def user_from_token(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    try:
+        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO])["sub"]
+    except Exception:
+        return None
 
 
 # Owner subscriptions are now RigRent's only revenue source from the rental
@@ -892,7 +957,8 @@ async def root():
 
 
 @api.post("/auth/register")
-async def register(data: RegisterIn):
+async def register(data: RegisterIn, request: Request):
+    check_rate(f"register:{client_ip(request)}", 10, 3600)
     email = data.email.lower().strip()
     exists = await db.users.find_one({"email": email})
     if exists:
@@ -920,14 +986,238 @@ async def register(data: RegisterIn):
 
 
 @api.post("/auth/login")
-async def login(data: LoginIn):
+async def login(data: LoginIn, request: Request):
     email = data.email.lower().strip()
+    check_rate(f"login:ip:{client_ip(request)}", 30, 600)
+    check_rate(f"login:email:{email}", 10, 600)
     user = await db.users.find_one({"email": email, "active": True})
     dummy = "$2b$12$" + "x" * 53
     valid = pwd_context.verify(data.password, user["password_hash"] if user else dummy)
     if not user or not valid:
         raise HTTPException(status_code=401, detail="Incorrect email or password")
     return {"token": make_token(user["id"]), "user": public_user(user)}
+
+
+# ------------------------------------------------ forgot password + email ----
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+MAIL_FROM = os.environ.get("MAIL_FROM", "") or SMTP_USER
+RESET_CODE_MINUTES = 15
+RESET_MAX_ATTEMPTS = 5
+
+
+def email_configured() -> bool:
+    return bool(SMTP_HOST and MAIL_FROM)
+
+
+def _send_email_blocking(to: str, subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["From"] = f"RigRent <{MAIL_FROM}>"
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    ctx = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=20) as srv:
+            if SMTP_USER:
+                srv.login(SMTP_USER, SMTP_PASSWORD)
+            srv.send_message(msg)
+    else:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as srv:
+            srv.starttls(context=ctx)
+            if SMTP_USER:
+                srv.login(SMTP_USER, SMTP_PASSWORD)
+            srv.send_message(msg)
+
+
+async def send_email(to: str, subject: str, body: str) -> bool:
+    if not email_configured():
+        logger.error("Email is not configured (set SMTP_HOST, SMTP_USER, SMTP_PASSWORD, MAIL_FROM)")
+        return False
+    try:
+        await run_in_threadpool(_send_email_blocking, to, subject, body)
+        return True
+    except Exception as e:
+        logger.error(f"send_email failed: {e}")
+        return False
+
+
+def _reset_code_hash(user_id: str, code: str) -> str:
+    return hmac.new(JWT_SECRET.encode(), f"{user_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+@api.post("/auth/forgot-password")
+async def forgot_password(data: ForgotPasswordIn, request: Request):
+    """Emails a 6-digit code. Always answers the same way so it can't be used
+    to find out which emails have accounts."""
+    email = data.email.lower().strip()
+    check_rate(f"forgot:ip:{client_ip(request)}", 10, 3600)
+    check_rate(f"forgot:email:{email}", 3, 3600)
+    user = await db.users.find_one({"email": email, "active": True})
+    if user:
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        await db.password_resets.delete_many({"user_id": user["id"]})
+        await db.password_resets.insert_one({
+            "user_id": user["id"],
+            "code_hash": _reset_code_hash(user["id"], code),
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=RESET_CODE_MINUTES)).isoformat(),
+            "attempts": 0,
+        })
+        await send_email(
+            email,
+            "Your RigRent password reset code",
+            f"Your RigRent password reset code is {code}.\n\n"
+            f"It expires in {RESET_CODE_MINUTES} minutes. If you didn't ask to reset your password, "
+            "you can ignore this email - your password has not changed.",
+        )
+    return {"ok": True, "message": "If an account exists for that email, we've sent a 6-digit code."}
+
+
+@api.post("/auth/reset-password")
+async def reset_password(data: ResetPasswordIn, request: Request):
+    email = data.email.lower().strip()
+    check_rate(f"reset:ip:{client_ip(request)}", 20, 3600)
+    bad = HTTPException(status_code=400, detail="That code is incorrect or has expired. Request a new one.")
+    user = await db.users.find_one({"email": email, "active": True})
+    if not user:
+        raise bad
+    rec = await db.password_resets.find_one({"user_id": user["id"]})
+    if not rec:
+        raise bad
+    if datetime.fromisoformat(rec["expires_at"]) < datetime.now(timezone.utc) or rec.get("attempts", 0) >= RESET_MAX_ATTEMPTS:
+        await db.password_resets.delete_many({"user_id": user["id"]})
+        raise bad
+    if not hmac.compare_digest(rec["code_hash"], _reset_code_hash(user["id"], data.code)):
+        await db.password_resets.update_one({"user_id": user["id"]}, {"$inc": {"attempts": 1}})
+        raise bad
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {"password_hash": pwd_context.hash(data.password), "password_set": True, "password_changed_at": now_iso()}},
+    )
+    await db.password_resets.delete_many({"user_id": user["id"]})
+    return {"ok": True}
+
+
+# ----------------------------------------------------- Sign in with Apple -----
+APPLE_BUNDLE_ID = os.environ.get("APPLE_BUNDLE_ID", "com.rigrent.app")
+APPLE_TEAM_ID = os.environ.get("APPLE_TEAM_ID", "")
+APPLE_KEY_ID = os.environ.get("APPLE_KEY_ID", "")
+APPLE_PRIVATE_KEY = os.environ.get("APPLE_PRIVATE_KEY", "").replace("\\n", "\n")
+_apple_jwks = None
+
+
+def _verify_apple_token(identity_token: str) -> dict:
+    """Check Apple's signature, audience (our app) and issuer. Raises on any failure."""
+    global _apple_jwks
+    if _apple_jwks is None:
+        _apple_jwks = jwt.PyJWKClient("https://appleid.apple.com/auth/keys")
+    key = _apple_jwks.get_signing_key_from_jwt(identity_token).key
+    return jwt.decode(
+        identity_token, key, algorithms=["RS256"],
+        audience=APPLE_BUNDLE_ID, issuer="https://appleid.apple.com",
+    )
+
+
+def apple_revoke_configured() -> bool:
+    return bool(APPLE_TEAM_ID and APPLE_KEY_ID and APPLE_PRIVATE_KEY)
+
+
+def _apple_client_secret() -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {"iss": APPLE_TEAM_ID, "iat": now, "exp": now + timedelta(minutes=10),
+         "aud": "https://appleid.apple.com", "sub": APPLE_BUNDLE_ID},
+        APPLE_PRIVATE_KEY, algorithm="ES256", headers={"kid": APPLE_KEY_ID},
+    )
+
+
+def _apple_token_call(path: str, data: dict) -> dict:
+    resp = requests.post(f"https://appleid.apple.com/auth/{path}",
+                         data={"client_id": APPLE_BUNDLE_ID, "client_secret": _apple_client_secret(), **data}, timeout=20)
+    resp.raise_for_status()
+    return resp.json() if resp.content else {}
+
+
+async def apple_exchange_code(code: str) -> Optional[str]:
+    """Trade the one-time authorization code for a refresh token (needed later to revoke)."""
+    if not apple_revoke_configured():
+        return None
+    try:
+        out = await run_in_threadpool(_apple_token_call, "token", {"grant_type": "authorization_code", "code": code})
+        return out.get("refresh_token")
+    except Exception as e:
+        logger.error(f"apple code exchange failed: {e}")
+        return None
+
+
+async def apple_revoke(refresh_token: Optional[str]) -> None:
+    """Apple requires revoking Sign in with Apple tokens when an account is deleted."""
+    if not refresh_token or not apple_revoke_configured():
+        return
+    try:
+        await run_in_threadpool(_apple_token_call, "revoke", {"token": refresh_token, "token_type_hint": "refresh_token"})
+    except Exception as e:
+        logger.error(f"apple revoke failed: {e}")
+
+
+@api.post("/auth/apple")
+async def apple_login(data: AppleLoginIn, request: Request):
+    check_rate(f"apple:{client_ip(request)}", 30, 600)
+    try:
+        claims = await run_in_threadpool(_verify_apple_token, data.identity_token)
+    except Exception as e:
+        logger.error(f"apple token rejected: {e}")
+        raise HTTPException(status_code=401, detail="Apple sign-in couldn't be verified. Please try again.")
+    sub = claims["sub"]
+    email = (claims.get("email") or "").lower().strip()
+    email_verified = str(claims.get("email_verified", "")).lower() in ("true", "1")
+
+    user = await db.users.find_one({"apple_sub": sub})
+    if not user and email and email_verified:
+        existing = await db.users.find_one({"email": email})
+        if existing:
+            if existing.get("role") == "admin":
+                raise HTTPException(status_code=403, detail="Administrator accounts must sign in with their password.")
+            await db.users.update_one({"id": existing["id"]}, {"$set": {"apple_sub": sub}})
+            user = {**existing, "apple_sub": sub}
+    if user and not user.get("active", True):
+        raise HTTPException(status_code=403, detail="This account is closed.")
+
+    if not user:
+        if not data.role:
+            raise HTTPException(status_code=409, detail="role_required")
+        if not email:
+            raise HTTPException(status_code=400, detail="Apple didn't share an email address. Please try again or register with email.")
+        user = {
+            "id": str(uuid.uuid4()),
+            "name": (data.full_name or "").strip() or "Apple user",
+            "email": email,
+            "password_hash": pwd_context.hash(secrets.token_urlsafe(32)),
+            "password_set": False,
+            "auth_provider": "apple",
+            "apple_sub": sub,
+            "role": data.role,
+            "active": True,
+            "license_verified": False,
+            "insurance_verified": False,
+            "license_info": None,
+            "insurance_info": None,
+            "license_status": "not_submitted",
+            "insurance_status": "not_submitted",
+            "license_note": None,
+            "insurance_note": None,
+            "created_at": now_iso(),
+        }
+        await db.users.insert_one(dict(user))
+
+    if data.authorization_code:
+        refresh = await apple_exchange_code(data.authorization_code)
+        if refresh:
+            await db.users.update_one({"id": user["id"]}, {"$set": {"apple_refresh_token": refresh}})
+    return {"token": make_token(user["id"]), "user": public_user(user)}
+
 
 
 @api.get("/auth/me")
@@ -938,6 +1228,7 @@ async def me(user: dict = Depends(get_current_user)):
 # =========================================================== VERIFICATION =====
 @api.post("/verify/document")
 async def verify_document(data: VerifyIn, user: dict = Depends(get_current_user)):
+    check_rate(f"verify:{user['id']}", 15, 3600)
     media_type = "image/jpeg"
     try:
         raw = base64.b64decode(data.image_base64)
@@ -1015,6 +1306,7 @@ class BarcodeIn(BaseModel):
 @api.post("/verify/license-barcode")
 async def verify_license_barcode(data: BarcodeIn, user: dict = Depends(get_current_user)):
     """Verify a license from the PDF417 barcode on its back (no AI, no photo)."""
+    check_rate(f"verify:{user['id']}", 15, 3600)
     extracted = parse_aamva(data.barcode)
     verdict = evaluate_license(
         {"readable": extracted["is_readable"], "full_name": extracted["full_name"],
@@ -1026,6 +1318,32 @@ async def verify_license_barcode(data: BarcodeIn, user: dict = Depends(get_curre
     return await _record_verification(
         user, "license", extracted, verdict["passed"], verdict["status"], verdict["expired"], verdict["note"], None
     )
+
+
+class ExtractIn(BaseModel):
+    image_base64: str = Field(max_length=12_000_000)
+
+
+@api.post("/extract/insurance")
+async def extract_insurance(data: ExtractIn, user: dict = Depends(require("owner", "admin"))):
+    """Read an insurance card/declarations page so the listing form can fill itself in.
+    Nothing is saved - the owner reviews the values and submits the listing as usual."""
+    check_rate(f"extract:{user['id']}", 30, 3600)
+    try:
+        raw = base64.b64decode(data.image_base64, validate=False)
+        media_type = _detect_image_type(raw)
+        extracted = await ai_extract("insurance", data.image_base64, media_type)
+    except Exception as e:
+        logger.error(f"insurance extract failed: {e}")
+        raise HTTPException(status_code=502, detail="Could not read the document. Please retake a clear photo.")
+    exp = _parse_any_date(extracted.get("expiry_date"))
+    return {
+        "readable": bool(extracted.get("is_readable", False)),
+        "provider": (extracted.get("provider") or "").strip(),
+        "policy_number": (extracted.get("policy_number") or "").strip(),
+        "expiry_date": exp.isoformat() if exp else "",
+        "expired": bool(exp and exp < datetime.now(timezone.utc).date()),
+    }
 
 
 @api.get("/verify/status")
@@ -1044,12 +1362,46 @@ async def verify_status(user: dict = Depends(get_current_user)):
 
 
 # ================================================================ UPLOAD ======
+MAX_UPLOAD_BYTES = 60 * 1024 * 1024
+ALLOWED_UPLOAD_TYPES = {
+    "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
+    "image/heic": "heic", "image/heif": "heif",
+    "video/mp4": "mp4", "video/quicktime": "mov", "application/pdf": "pdf",
+}
+
+
+def sniff_upload_type(content: bytes) -> Optional[str]:
+    """Identify the real file type from its bytes (never trust the client's claim)."""
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    if content[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if content.startswith(b"%PDF"):
+        return "application/pdf"
+    if content[4:8] == b"ftyp":
+        brand = content[8:12]
+        if brand in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+            return "image/heic"
+        if brand == b"qt  ":
+            return "video/quicktime"
+        return "video/mp4"
+    return None
+
+
 @api.post("/upload")
 async def upload(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    content = await file.read()
-    ext = (file.filename or "file").split(".")[-1].lower()
-    path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.{ext}"
-    ctype = file.content_type or "application/octet-stream"
+    check_rate(f"upload:{user['id']}", 120, 3600)
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File is too large (60 MB max)")
+    ctype = sniff_upload_type(content)
+    if not ctype:
+        raise HTTPException(status_code=400, detail="Unsupported file type. Upload a photo, video or PDF.")
+    path = f"{APP_NAME}/uploads/{user['id']}/{uuid.uuid4()}.{ALLOWED_UPLOAD_TYPES[ctype]}"
     try:
         await put_object(path, content, ctype)
     except Exception as e:
@@ -1063,8 +1415,8 @@ async def upload(file: UploadFile = File(...), user: dict = Depends(get_current_
 async def decode_vin(vin: str):
     """Look up year/make/model from a VIN using NHTSA's free public vPIC API."""
     vin = vin.strip().upper()
-    if len(vin) != 17:
-        raise HTTPException(status_code=400, detail="VIN must be 17 characters")
+    if not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin):
+        raise HTTPException(status_code=400, detail="VIN must be 17 letters/numbers (no I, O or Q)")
 
     def _fetch():
         resp = requests.get(
@@ -1096,16 +1448,31 @@ async def decode_vin(vin: str):
 
 
 @api.get("/files/{path:path}")
-async def files(path: str, token: Optional[str] = Query(None)):
-    rec = await db.uploads.find_one({"path": path})
-    if not rec:
+async def files(path: str, request: Request, token: Optional[str] = Query(None)):
+    # Identity documents (license / insurance photos) are private: only the person
+    # who uploaded them or an admin may open them. Everything else uploaded through
+    # /upload (rig photos, inspection media) stays viewable by link, as before.
+    private = await db.verifications.find_one({"storage_path": path}, {"_id": 0, "user_id": 1})
+    if private:
+        header = request.headers.get("authorization", "")
+        bearer_token = header[7:] if header.lower().startswith("bearer ") else None
+        uid = user_from_token(bearer_token or token)
+        viewer = await db.users.find_one({"id": uid, "active": True}, {"_id": 0, "id": 1, "role": 1}) if uid else None
+        if not viewer or (viewer["id"] != private["user_id"] and viewer["role"] != "admin"):
+            raise HTTPException(status_code=404, detail="File not found")
+    elif not await db.uploads.find_one({"path": path}):
         raise HTTPException(status_code=404, detail="File not found")
     try:
         content, ctype = await get_object(path)
     except Exception as e:
         logger.error(f"download failed: {e}")
         raise HTTPException(status_code=404, detail="File not found")
-    return Response(content=content, media_type=ctype)
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600" if private else "public, max-age=86400"}
+    if ctype not in ALLOWED_UPLOAD_TYPES:
+        # Old files with an unexpected type are never rendered by the browser.
+        ctype = "application/octet-stream"
+        headers["Content-Disposition"] = "attachment"
+    return Response(content=content, media_type=ctype, headers=headers)
 
 
 # =============================================================== LISTINGS =====
@@ -1398,7 +1765,7 @@ async def list_listings(
     if kind:
         query["kind"] = kind
     if q:
-        query["title"] = {"$regex": q, "$options": "i"}
+        query["title"] = {"$regex": re.escape(q[:80]), "$options": "i"}
 
     # "Near me" search: sort by real distance from the renter's device location.
     if lat is not None and lng is not None:
@@ -2275,6 +2642,9 @@ async def pay_booking(bid: str, user: dict = Depends(get_current_user)):
 async def stripe_webhook(request: Request):
     """Stripe calls this when a checkout session completes. Register this URL
     (https://<your-railway-domain>/api/stripe/webhook) in the Stripe dashboard."""
+    if not STRIPE_WEBHOOK_SECRET:
+        # An empty secret would let anyone forge a valid signature.
+        raise HTTPException(status_code=503, detail="Webhook not configured")
     payload = await request.body()
     sig = request.headers.get("stripe-signature", "")
 
@@ -2718,6 +3088,7 @@ _USER_FIELDS_TO_ERASE = [
     "stripe_account_id", "stripe_customer_id",
     "subscription_id", "subscription_item_id", "subscription_tier",
     "driver_subscription_id", "driver_subscription_item_id",
+    "apple_sub", "apple_refresh_token", "password_set", "auth_provider",
 ]
 
 
@@ -2736,8 +3107,9 @@ async def delete_account(data: DeleteAccountIn, user: dict = Depends(get_current
     uid = user["id"]
     if user["role"] == "admin":
         raise HTTPException(status_code=403, detail="Administrator accounts can't be deleted from the app. Contact support.")
-    if not user.get("password_hash") or not pwd_context.verify(data.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect password")
+    if user.get("password_set", True) is not False:  # Apple-only accounts have no password to check
+        if not data.password or not user.get("password_hash") or not pwd_context.verify(data.password, user["password_hash"]):
+            raise HTTPException(status_code=401, detail="Incorrect password")
 
     # 1. Never strand a trip in progress, a payment, or an unresolved dispute.
     party = {"$or": [{"owner_id": uid}, {"renter_id": uid}]}
@@ -2748,6 +3120,9 @@ async def delete_account(data: DeleteAccountIn, user: dict = Depends(get_current
             status_code=409,
             detail="Finish or cancel your approved/active bookings and resolve any open disputes before deleting your account.",
         )
+
+    # 1b. Apple requires revoking the Sign in with Apple link when an account is deleted.
+    await apple_revoke(user.get("apple_refresh_token"))
 
     # 2. Stop all billing first — never delete someone who is still being charged.
     #    Each id is cleared as soon as its subscription is gone, so a retry
@@ -3676,10 +4051,29 @@ async def on_shutdown():
 
 
 app.include_router(api)
+
+_extra_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_ORIGINS = list({
+    FRONTEND_URL.rstrip("/"),
+    "https://truckxchange-frontend.vercel.app",
+    "http://localhost:8081", "http://localhost:19006", "http://localhost:3000",
+    *_extra_origins,
+})
+# The app authenticates with a bearer token (not cookies), and native apps ignore
+# CORS, so only the known web origins need to be allowed.
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response

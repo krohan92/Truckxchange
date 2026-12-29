@@ -3,21 +3,23 @@ import { View, StyleSheet, ScrollView, Pressable } from "react-native";
 import { Image } from "expo-image";
 import { useRouter, useFocusEffect } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { apiFetch, fileUrl } from "@/src/api/client";
+import { apiFetch, fileUrl, getToken } from "@/src/api/client";
 import { Txt, Display, Icon, Loader, Badge, Card, Btn, EmptyState } from "@/src/ui";
 import { colors, spacing, radius, type } from "@/src/theme";
 import { goBack } from "@/src/nav";
 
-const TONE: any = { verified: "success", rejected: "error", expired: "error" };
+const TONE: any = { verified: "success", rejected: "error", expired: "error", pending_review: "warning" };
 
 export default function Admin() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [token, setToken] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const data = await apiFetch<any[]>("/admin/verifications");
+    setToken(await getToken());
     setItems(data);
   }, []);
 
@@ -48,7 +50,7 @@ export default function Admin() {
                   <Badge label={v.status} tone={TONE[v.status] || "warning"} />
                 </View>
               </View>
-              {v.storage_path ? <Image source={{ uri: fileUrl(v.storage_path) }} style={styles.img} contentFit="cover" /> : null}
+              {v.storage_path ? <Image source={{ uri: fileUrl(v.storage_path), headers: token ? { Authorization: `Bearer ${token}` } : undefined }} style={styles.img} contentFit="cover" /> : null}
               {Object.entries(v.extracted || {}).filter(([k]) => !["is_readable", "notes"].includes(k)).map(([k, val]) => (
                 <View key={k} style={{ flexDirection: "row", justifyContent: "space-between" }}>
                   <Txt size={type.sm} color={colors.onSurfaceSecondary}>{k.replace(/_/g, " ")}</Txt>

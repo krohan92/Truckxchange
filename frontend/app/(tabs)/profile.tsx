@@ -391,9 +391,11 @@ export default function Profile() {
             ) : (
               <>
                 <Txt color={colors.onSurfaceSecondary} size={type.sm}>
-                  This cancels your active subscriptions, closes your listings, requests and applications, and erases your profile, documents and uploaded files. Past bookings, payments, reviews and messages are kept but shown as "Deleted user". You cannot delete while you have an approved or active booking or an open dispute. Enter your password to confirm.
+                  This cancels your active subscriptions, closes your listings, requests and applications, and erases your profile, documents and uploaded files. Past bookings, payments, reviews and messages are kept but shown as "Deleted user". You cannot delete while you have an approved or active booking or an open dispute. {user.has_password === false ? "Tap the button below to confirm." : "Enter your password to confirm."}
                 </Txt>
-                <Field label="Password" value={delPassword} onChangeText={setDelPassword} secureTextEntry testID="delete-password" />
+                {user.has_password === false ? null : (
+                  <Field label="Password" value={delPassword} onChangeText={setDelPassword} secureTextEntry testID="delete-password" />
+                )}
                 {delError ? <Txt color={colors.error} size={type.sm}>{delError}</Txt> : null}
                 <Btn
                   title="Permanently Delete"
@@ -402,10 +404,10 @@ export default function Profile() {
                   loading={delBusy}
                   testID="delete-confirm-btn"
                   onPress={async () => {
-                    if (!delPassword) { setDelError("Enter your password."); return; }
+                    if (user.has_password !== false && !delPassword) { setDelError("Enter your password."); return; }
                     setDelBusy(true); setDelError("");
                     try {
-                      await apiFetch("/account/delete", { method: "POST", body: { password: delPassword } });
+                      await apiFetch("/account/delete", { method: "POST", body: user.has_password === false ? {} : { password: delPassword } });
                       await logout();
                       router.replace("/auth");
                     } catch (e: any) {
